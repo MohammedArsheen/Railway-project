@@ -1662,3 +1662,11 @@
 .direct-track-visualizer.anim-rtl {
   animation: slide-in-rtl 2s cubic-bezier(0.1, 0.8, 0.2, 1) forwards;
 }
+.telemetry-banner { display:flex; justify-content:space-between; align-items:center; gap:14px; flex-wrap:wrap; background:#eef5fb; border:1px solid #b9d2e8; border-radius:12px; padding:14px 18px; margin-bottom:16px; color:#112d4e; }
+.telemetry-banner strong { display:block; font-size:15px; }
+.telemetry-banner small { display:block; margin-top:5px; max-width:680px; color:#49647d; }
+.telemetry-actions { display:flex; flex-wrap:wrap; gap:8px; }
+.telemetry-actions button { background:white; color:#214a70; border:1px solid #b5c8d8; border-radius:8px; padding:7px 12px; cursor:pointer; }
+.telemetry-actions .selected-mode { background:#234f7e; color:white; border-color:#234f7e; }
+.direct-coach-block.unknown,.schematic-coach-btn.unknown { background:#e5e9ed !important; color:#495664 !important; border-color:#aab7c3 !important; }
+.telemetry-note { color:#536a80; font-size:.85rem; line-height:1.5; margin-top:12px; }

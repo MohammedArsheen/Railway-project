@@ -35,3 +35,11 @@ yarn-error.log*
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local telemetry and camera configuration
+*.sqlite3
+*.sqlite3-*
+.env
+edge_ai/config.local.yaml
+edge_ai/weights/
+railvision-verified-ui.png

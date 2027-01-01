@@ -1,4 +1,10 @@
 from fastapi import FastAPI, HTTPException, Query
+import os
+import sqlite3
+import time
+from pathlib import Path
+from typing import Literal
+from contextlib import closing
 from fastapi.middleware.cors import CORSMiddleware
 from models import TrainStatus, CoachOccupancy
 from typing import List
@@ -6,15 +12,15 @@ import uvicorn
 
 app = FastAPI(
     title="RailVision AI Server",
-    description="Real-time passenger guidance and coach occupancy server for Indian Railways",
-    version="1.0.0"
+    description="Educational coach occupancy monitoring prototype",
+    version="2.0.0"
 )
 
 # Enable CORS for React frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # In production, specify frontend URL
-    allow_credentials=True,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:4173", "http://127.0.0.1:4173"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -65,10 +71,10 @@ def generate_backend_coaches(seed: int) -> List[CoachOccupancy]:
         
         status = "Low"
         color = "Green"
-        if occupancy_percentage >= 80:
+        if occupancy_percentage >= 75:
             status = "High"
             color = "Red"
-        elif occupancy_percentage >= 50:
+        elif occupancy_percentage >= 40:
             status = "Medium"
             color = "Yellow"
             
@@ -76,6 +82,7 @@ def generate_backend_coaches(seed: int) -> List[CoachOccupancy]:
             coach_id=coach_id,
             occupancy_percentage=occupancy_percentage,
             passenger_count=passenger_count,
+            capacity=max_capacity,
             status=status,
             color=color,
             is_women_only=is_women_only,
@@ -132,61 +139,113 @@ train_database = {
     )
 }
 
+DB_PATH = Path(os.environ.get("RAILVISION_DB", Path(__file__).with_name("railvision.sqlite3")))
+FRESH_SECONDS = 20
+
+
+def db_connection():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(DB_PATH, timeout=5)
+    db.row_factory = sqlite3.Row
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS observations (
+            train_id TEXT NOT NULL, coach_id TEXT NOT NULL,
+            passenger_count INTEGER NOT NULL, occupancy INTEGER NOT NULL,
+            source TEXT NOT NULL, observed_at REAL NOT NULL,
+            model_name TEXT, inference_ms REAL,
+            PRIMARY KEY(train_id, coach_id)
+        )
+    """)
+    return db
+
+
+def occupancy_band(value: int):
+    return ("High", "Red") if value >= 75 else ("Medium", "Yellow") if value >= 40 else ("Low", "Green")
+
+
+def observed_train(train_id: str, db, now: float | None = None) -> TrainStatus:
+    if train_id not in train_database:
+        raise HTTPException(status_code=404, detail="Train not found")
+    now = time.time() if now is None else now
+    train = train_database[train_id].model_copy(deep=True)
+    rows = {
+        row["coach_id"]: row
+        for row in db.execute("SELECT * FROM observations WHERE train_id=?", (train_id,))
+    }
+    for coach in train.coaches:
+        row = rows.get(coach.coach_id)
+        if row:
+            coach.passenger_count = row["passenger_count"]
+            coach.occupancy_percentage = row["occupancy"]
+            coach.source = row["source"]
+            coach.observed_at = row["observed_at"]
+            coach.model_name = row["model_name"]
+            coach.inference_ms = row["inference_ms"]
+            coach.telemetry_status = "fresh" if now - coach.observed_at <= FRESH_SECONDS else "stale"
+            coach.status, coach.color = occupancy_band(coach.occupancy_percentage)
+    return train
+
+
 @app.get("/")
 def read_root():
-    return {"message": "Welcome to RailVision AI Server. Live API is running."}
+    return {"message": "RailVision API is running", "timetable": "illustrative"}
+
+
+@app.get("/api/health")
+def health():
+    with closing(db_connection()) as db:
+        db.execute("SELECT 1").fetchone()
+    return {"api": "online", "database": "online", "fresh_seconds": FRESH_SECONDS,
+            "timetable": "illustrative", "camera_availability": "reported_by_edge_clients"}
+
+
+@app.get("/api/trains", response_model=List[TrainStatus])
+def list_trains():
+    with closing(db_connection()) as db:
+        now = time.time()
+        return [observed_train(train_id, db, now) for train_id in train_database]
+
 
 @app.get("/api/train/{train_id}", response_model=TrainStatus)
 def get_train_status(train_id: str):
-    if train_id not in train_database:
-        raise HTTPException(status_code=404, detail="Train not found")
-    return train_database[train_id]
+    with closing(db_connection()) as db:
+        return observed_train(train_id, db)
+
 
 @app.post("/api/train/{train_id}/coach/{coach_id}", response_model=CoachOccupancy)
-def update_coach_occupancy(train_id: str, coach_id: str, occupancy: int = Query(..., ge=0, le=100), passenger_count: int = Query(..., ge=0)):
+def update_coach_occupancy(
+    train_id: str, coach_id: str,
+    occupancy: int = Query(..., ge=0, le=100),
+    passenger_count: int = Query(..., ge=0, le=10000),
+    source: Literal["synthetic", "manual", "recorded", "camera"] = "manual",
+    model_name: str | None = Query(None, max_length=100),
+    inference_ms: float | None = Query(None, ge=0, le=60000),
+):
     if train_id not in train_database:
-        raise HTTPException(status_code=404, detail="Train not found")
-    
-    train = train_database[train_id]
-    coach_found = False
-    
-    # Calculate status and color
-    if occupancy >= 75:
-        status = "High"
-        color = "Red"
-    elif occupancy >= 40:
-        status = "Medium"
-        color = "Yellow"
-    else:
-        status = "Low"
-        color = "Green"
-        
-    for coach in train.coaches:
-        if coach.coach_id == coach_id:
-            coach.occupancy_percentage = occupancy
-            coach.passenger_count = passenger_count
-            coach.status = status
-            coach.color = color
-            coach_found = True
-            return coach
-            
-    if not coach_found:
-        # Create a new coach if it doesn't exist
-        is_women = coach_id.lower().startswith('w')
-        is_fc = coach_id.lower().startswith('fc')
-        is_da = coach_id.lower().startswith('da')
-        new_coach = CoachOccupancy(
-            coach_id=coach_id,
-            occupancy_percentage=occupancy,
-            passenger_count=passenger_count,
-            status=status,
-            color=color,
-            is_women_only=is_women,
-            is_first_class=is_fc,
-            is_differently_abled=is_da
-        )
-        train.coaches.append(new_coach)
-        return new_coach
+        raise HTTPException(404, "Train not found")
+    configured = next((c for c in train_database[train_id].coaches if c.coach_id == coach_id), None)
+    if configured is None:
+        raise HTTPException(404, "Unknown coach; use configured train and coach IDs")
+    expected = min(100, round(100 * passenger_count / configured.capacity))
+    if abs(expected - occupancy) > 1:
+        raise HTTPException(422, "Occupancy is inconsistent with count and configured capacity")
+    # Manual/synthetic telemetry is never classified as a camera observation.
+    if source in ("synthetic", "manual"):
+        model_name = None
+        inference_ms = None
+    now = time.time()
+    with closing(db_connection()) as db:
+        with db:
+            db.execute("""
+                INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(train_id, coach_id) DO UPDATE SET
+                    passenger_count=excluded.passenger_count, occupancy=excluded.occupancy,
+                    source=excluded.source, observed_at=excluded.observed_at,
+                    model_name=excluded.model_name, inference_ms=excluded.inference_ms
+            """, (train_id, coach_id, passenger_count, expected, source, now, model_name, inference_ms))
+        train = observed_train(train_id, db, now)
+    return next(c for c in train.coaches if c.coach_id == coach_id)
+
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("main:app", host="127.0.0.1", port=8000)

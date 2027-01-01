@@ -1,70 +1,19 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
+import { mergeTrains, sourceLabel, usable, displayPercent, displayCount, displayBand, cameraStats } from './telemetry.js';
 import { 
   Train, 
-  Activity, 
   Users, 
   AlertTriangle, 
   TrendingUp, 
-  ArrowRight, 
   Settings, 
   Tv, 
   Clock, 
   MapPin, 
-  RotateCcw,
   Sparkles,
   Camera
 } from 'lucide-react';
 import './App.css';
 import trainBannerImg from './assets/suburban_train_banner.png';
-
-// Helper to generate a seat & aisle crowd heatmap grid inside a coach
-function getCoachHeatCells(occupancyPercentage) {
-  const rows = 5; // 2 seat rows, 1 aisle, 2 seat rows
-  const cols = 15; // length of coach
-  const totalCells = rows * cols;
-  
-  const occupiedCount = Math.round((occupancyPercentage / 100) * totalCells);
-  const cells = Array.from({ length: totalCells }, (_, index) => {
-    const r = Math.floor(index / cols);
-    const c = index % cols;
-    const isAisle = r === 2;
-    const isDoorArea = c <= 2 || c >= 12;
-    
-    return { r, c, isAisle, isDoorArea, type: 'empty' };
-  });
-
-  // Simple deterministic layout based on occupancy
-  let count = 0;
-  // 1. Fill seats first
-  for (let i = 0; i < totalCells; i++) {
-    if (count >= occupiedCount) break;
-    const cell = cells[i];
-    if (!cell.isAisle) {
-      cell.type = 'seated';
-      count++;
-    }
-  }
-  // 2. Fill aisle with standing
-  for (let i = 0; i < totalCells; i++) {
-    if (count >= occupiedCount) break;
-    const cell = cells[i];
-    if (cell.isAisle && !cell.isDoorArea) {
-      cell.type = 'standing';
-      count++;
-    }
-  }
-  // 3. Fill door areas with congested if occupancy is high
-  for (let i = 0; i < totalCells; i++) {
-    if (count >= occupiedCount) break;
-    const cell = cells[i];
-    if (cell.isDoorArea) {
-      cell.type = occupancyPercentage >= 80 ? 'congested' : 'standing';
-      count++;
-    }
-  }
-  
-  return cells;
-}
 
 // Helper to generate 13 compartments with realistic details based on image specifications
 function generateCoaches(trainId) {
@@ -229,300 +178,108 @@ const INITIAL_TRAINS = {
 };
 
 function App() {
-  const [activeTab, setActiveTab] = useState('admin'); // Set 'admin' as default tab to make it look like the dashboard immediately
-  const [trains, setTrains] = useState(INITIAL_TRAINS);
+  const emptyLayout = () => Object.fromEntries(Object.entries(INITIAL_TRAINS).map(([id, t]) => [id, { ...t, coaches: [] }]));
+  const [activeTab, setActiveTab] = useState('admin');
+  const [trains, setTrains] = useState(emptyLayout);
   const [selectedTrainId, setSelectedTrainId] = useState("12635");
   const [selectedCoachId, setSelectedCoachId] = useState("GS1");
-  const [isArriving, setIsArriving] = useState(false);
-  const [isSimulating, setIsSimulating] = useState(true);
+  const [mode, setMode] = useState("api");
+  const [connection, setConnection] = useState("connecting");
+  const [health, setHealth] = useState(null);
+  const [platformFilter, setPlatformFilter] = useState("all");
   const [animationSessionId, setAnimationSessionId] = useState(Date.now());
-
-  const [logs, setLogs] = useState([
-    { time: new Date().toLocaleTimeString(), message: "System Initialized. Connected to Southern Railways Chennai Yard CCTV nodes.", type: "info" },
-    { time: new Date().toLocaleTimeString(), message: "5-Track platform monitoring online. Ready to read edge telemetry.", type: "success" }
-  ]);
-  
-  const logsEndRef = useRef(null);
-
+  const apiConnected = connection === "online" && mode === "api";
+  const demo = mode === "demo";
   const activeTrain = trains[selectedTrainId] || trains["12635"];
+  const pct = c => displayPercent(c, demo, apiConnected);
+  const count = c => displayCount(c, demo, apiConnected);
+  const band = c => displayBand(c, demo, apiConnected);
+  const source = c => sourceLabel(c, demo, apiConnected);
+  const current = c => usable(c, demo, apiConnected);
 
-  // Auto-scroll logs
   useEffect(() => {
-    if (logsEndRef.current) {
-      logsEndRef.current.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [logs]);
-
-  // Try to fetch from central backend, fall back to simulation
-  useEffect(() => {
-    const fetchBackendData = async () => {
+    if (mode !== "api") return;
+    let stopped = false, timer, controller;
+    async function poll() {
+      controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
       try {
-        const response = await fetch(`http://localhost:8000/api/train/${selectedTrainId}`);
-        if (response.ok) {
-          const data = await response.json();
-          setTrains(prev => {
-            const updatedTrain = { ...prev[selectedTrainId] };
-            updatedTrain.train_name = data.train_name;
-            updatedTrain.origin_station = data.origin_station;
-            updatedTrain.destination_station = data.destination_station;
-            updatedTrain.departure_time = data.departure_time;
-            updatedTrain.expected_arrival_time = data.expected_arrival_time;
-            updatedTrain.halt_duration = data.halt_duration;
-            
-            // Map coaches from backend if backend returns 22 coaches
-            if (data.coaches && data.coaches.length === 22) {
-              updatedTrain.coaches = data.coaches;
-            }
-            
-            return { ...prev, [selectedTrainId]: updatedTrain };
-          });
-          addLog(`Fetched live central API update for Train ${selectedTrainId}.`, 'info');
+        const [tr, hr] = await Promise.all([
+          fetch("/api/trains", { cache: "no-store", signal: controller.signal }),
+          fetch("/api/health", { cache: "no-store", signal: controller.signal })
+        ]);
+        if (!tr.ok || !hr.ok) throw new Error("API unavailable");
+        const payload = mergeTrains(INITIAL_TRAINS, await tr.json());
+        const status = await hr.json();
+        if (!stopped) {
+          setTrains(payload);
+          setHealth(status);
+          setConnection("online");
         }
-      } catch (err) {
-        // Backend not running/unreachable, fallback silently to local mock simulation
+      } catch {
+        if (!stopped) {
+          setConnection("offline");
+          setHealth(null);
+        }
+      } finally {
+        clearTimeout(timeout);
+        if (!stopped) timer = setTimeout(poll, 2500);
       }
-    };
-
-    fetchBackendData();
-    const interval = setInterval(fetchBackendData, 5000);
-    return () => clearInterval(interval);
-  }, [selectedTrainId]);
-
-  // Live Simulation loop to drift passenger count and occupancy
-  useEffect(() => {
-    if (!isSimulating) return;
-
-    const interval = setInterval(() => {
-      setTrains(prevTrains => {
-        const updated = { ...prevTrains };
-        // Select random active train to drift
-        const trainIds = Object.keys(updated);
-        const randomTrainId = trainIds[Math.floor(Math.random() * trainIds.length)];
-        const train = updated[randomTrainId];
-        
-        // Select random coach out of 22
-        const coachIndex = Math.floor(Math.random() * train.coaches.length);
-        const coach = { ...train.coaches[coachIndex] };
-        
-        const maxCapacity = coach.is_first_class ? 50 : coach.is_differently_abled ? 30 : 100;
-        const delta = Math.floor(Math.random() * 9) - 4; // -4 to +4
-        let newCount = Math.max(1, coach.passenger_count + delta);
-        newCount = Math.min(newCount, maxCapacity);
-        
-        const newPercent = Math.round((newCount / maxCapacity) * 100);
-        let newStatus = "Low";
-        let newColor = "Green";
-        
-        if (newPercent >= 75) {
-          newStatus = "High";
-          newColor = "Red";
-        } else if (newPercent >= 40) {
-          newStatus = "Medium";
-          newColor = "Yellow";
-        }
-
-        train.coaches[coachIndex] = {
-          ...coach,
-          passenger_count: newCount,
-          occupancy_percentage: newPercent,
-          status: newStatus,
-          color: newColor
-        };
-
-        if (randomTrainId === selectedTrainId) {
-          addLog(`Edge AI [Train ${randomTrainId} - Coach ${coach.coach_id}]: Passengers: ${newCount}/${maxCapacity} (${newPercent}%, ${newStatus})`, newStatus.toLowerCase());
-        }
-
-        return updated;
-      });
-    }, 3000);
-
-    return () => clearInterval(interval);
-  }, [isSimulating, selectedTrainId]);
-
-  const addLog = (message, type = 'info') => {
-    const timestamp = new Date().toLocaleTimeString();
-    setLogs(prev => [...prev, { time: timestamp, message, type }]);
-  };
-
-  const handleSelectTrain = (trainId) => {
-    if (trainId === selectedTrainId) return;
-    setIsArriving(true);
-    setSelectedTrainId(trainId);
-    
-    // Set default coach of new train
-    const targetTrain = trains[trainId];
-    if (targetTrain && targetTrain.coaches.length > 0) {
-      setSelectedCoachId(targetTrain.coaches[0].coach_id);
     }
-    
-    addLog(`Switched focus to Platform ${targetTrain.platform}: ${targetTrain.train_name} (${trainId})`, 'info');
-    
-    // Reset arrival animation state
-    setTimeout(() => {
-      setIsArriving(false);
-      addLog(`Platform ${targetTrain.platform} Live camera feeds updated successfully.`, 'success');
-    }, 1800);
-  };
+    poll();
+    return () => { stopped = true; clearTimeout(timer); controller?.abort(); };
+  }, [mode]);
 
-  const handleDirectionChange = (dir) => {
+  useEffect(() => {
+    if (!activeTrain.coaches.some(c => c.coach_id === selectedCoachId)) {
+      setSelectedCoachId(activeTrain.coaches[0]?.coach_id || "");
+    }
+  }, [activeTrain, selectedCoachId]);
+
+  function changeMode(next) {
+    if (next === mode) return;
+    setMode(next);
+    setHealth(null);
+    setConnection("connecting");
+    setTrains(next === "demo" ? structuredClone(INITIAL_TRAINS) : emptyLayout());
+  }
+
+  function demoScenario(level) {
+    if (!demo) return;
     setTrains(prev => {
-      const updated = { ...prev };
-      const train = updated[selectedTrainId];
-      
-      // Swap origin & destination for realistic transit loop
-      const oldOrigin = train.origin_station;
-      train.origin_station = train.destination_station;
-      train.destination_station = oldOrigin;
-      train.direction = dir;
-      
-      // Update departure times slightly to show realistic changes
-      train.departure_time = dir === 'rtl' ? "10:15 AM" : "09:40 AM";
-      train.expected_arrival_time = dir === 'rtl' ? "11:55 AM" : "11:15 AM";
-      
-      return updated;
+      const train = prev[selectedTrainId];
+      return { ...prev, [selectedTrainId]: { ...train, coaches: train.coaches.map(c => {
+        const capacity = c.capacity || (c.is_first_class ? 50 : c.is_differently_abled ? 30 : 100);
+        const occupancy_percentage = level === "peak" ? 90 : 25;
+        return { ...c, capacity, occupancy_percentage, passenger_count: Math.round(capacity * occupancy_percentage / 100),
+          status: level === "peak" ? "High" : "Low", color: level === "peak" ? "Red" : "Green" };
+      }) } };
     });
-    
-    setIsArriving(true);
-    addLog(`Rerouting: Train ${selectedTrainId} travel direction changed to ${dir === 'ltr' ? 'Beach → Chengalpattu (LTR)' : 'Chengalpattu → Beach (RTL)'}.`, 'info');
-    setTimeout(() => {
-      setIsArriving(false);
-    }, 1800);
-  };
+  }
 
-  const handleSimulatePeak = () => {
-    setTrains(prev => {
-      const updated = { ...prev };
-      const train = updated[selectedTrainId];
-      train.coaches = train.coaches.map(c => {
-        const cap = c.is_first_class ? 50 : c.is_differently_abled ? 30 : 100;
-        const count = Math.floor(cap * 0.82) + Math.floor(Math.random() * (cap * 0.15));
-        const percent = Math.round((count / cap) * 100);
-        return {
-          ...c,
-          passenger_count: count,
-          occupancy_percentage: percent,
-          status: "High",
-          color: "Red"
-        };
-      });
-      return updated;
-    });
-    addLog(`Simulator: Forced peak hour occupancy levels for Train ${selectedTrainId}.`, "danger");
-  };
-
-  const handleSimulateOffPeak = () => {
-    setTrains(prev => {
-      const updated = { ...prev };
-      const train = updated[selectedTrainId];
-      train.coaches = train.coaches.map(c => {
-        const cap = c.is_first_class ? 50 : c.is_differently_abled ? 30 : 100;
-        const count = Math.floor(cap * 0.1) + Math.floor(Math.random() * (cap * 0.2));
-        const percent = Math.round((count / cap) * 100);
-        const status = percent >= 40 ? "Medium" : "Low";
-        const color = percent >= 40 ? "Yellow" : "Green";
-        return {
-          ...c,
-          passenger_count: count,
-          occupancy_percentage: percent,
-          status,
-          color
-        };
-      });
-      return updated;
-    });
-    addLog(`Simulator: Set low off-peak morning density for Train ${selectedTrainId}.`, "success");
-  };
-
-  const handleResetSimulation = () => {
-    setTrains(INITIAL_TRAINS);
-    addLog("Simulator: Restored default railway timetable telemetry.", "info");
-  };
-
-
-
-  // Metrics for Admin Dashboard
-  const activeTrainsList = Object.values(trains);
-  const totalPassengersAllTrains = activeTrainsList.reduce((sum, t) => {
-    return sum + t.coaches.reduce((cSum, c) => cSum + c.passenger_count, 0);
-  }, 0);
-  
-  const avgOccupancyActive = Math.round(
-    activeTrain.coaches.reduce((sum, c) => sum + c.occupancy_percentage, 0) / activeTrain.coaches.length
-  );
-  
-  const crowdedCoachesActive = activeTrain.coaches.filter(c => c.status === "High").length;
-
-  // Dynamic Live Alerts & Camera Status Calculations based on active trains
-  const getLiveAlerts = () => {
-    const alertList = [];
-    Object.values(trains).forEach((t) => {
-      t.coaches.forEach((c) => {
-        if (c.occupancy_percentage >= 80) {
-          alertList.push({
-            id: `occ-${t.train_id}-${c.coach_id}`,
-            coach: `GS${c.coach_id.replace('GS','') || c.coach_id} (Platform ${t.platform})`,
-            platform: t.platform,
-            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            desc: `Occupancy above ${c.occupancy_percentage}%`
-          });
-        }
-      });
-    });
-    
-    // Mock 1 offline camera to match the donut display
-    alertList.push({
-      id: 'cam-offline-17230-GS4',
-      coach: 'Camera GS4 (Platform 3)',
-      platform: 3,
-      time: '08:45 AM',
-      desc: 'Camera disconnected'
-    });
-
-    return alertList.slice(0, 3);
-  };
-
-  const activeAlerts = getLiveAlerts();
-  const totalCameras = activeTrainsList.length * 13;
-  const onlineCameras = totalCameras - 1;
-  const cameraOnlinePercentage = Math.round((onlineCameras / totalCameras) * 100);
-
-  const getSpecialBorderClass = (c) => {
-    if (c.is_women_only) return 'border-women';
-    if (c.is_first_class) return 'border-firstclass';
-    if (c.is_differently_abled) return 'border-disabled';
-    return '';
-  };
-
-  const getSpecialBadgeClass = (c) => {
-    if (c.is_women_only) return 'badge-women';
-    if (c.is_first_class) return 'badge-firstclass';
-    if (c.is_differently_abled) return 'badge-disabled';
-    return `badge-${c.status.toLowerCase()}`;
-  };
+  const handleSelectTrain = (id) => { setSelectedTrainId(id); setSelectedCoachId(trains[id]?.coaches[0]?.coach_id || ""); };
+  const allCoaches = Object.values(trains).flatMap(t => t.coaches);
+  const currentCoaches = allCoaches.filter(current);
+  const activeObserved = activeTrain.coaches.filter(current);
+  const totalReported = currentCoaches.reduce((sum,c) => sum + c.passenger_count, 0);
+  const activeAlerts = Object.values(trains).flatMap(t => t.coaches.filter(c => current(c) && c.occupancy_percentage >= 75).map(c => ({
+    id: t.train_id + "-" + c.coach_id, coach: c.coach_id + " (Platform " + t.platform + ")",
+    platform: t.platform, desc: "Reported occupancy " + pct(c) + " · " + source(c),
+    time: demo ? "Demo" : new Date(c.observed_at * 1000).toLocaleTimeString()
+  })));
+  const cameras = cameraStats(trains, apiConnected);
+  const onlineCameras = cameras.fresh;
+  const totalCameras = cameras.configured;
+  const cameraOnlinePercentage = totalCameras ? Math.round(onlineCameras / totalCameras * 100) : 0;
+  const apiText = demo ? "DEMO MODE — illustrative values" : apiConnected ? "API connected · telemetry source labeled per coach" :
+    connection === "connecting" ? "Connecting to local API — no live readings yet" : "API offline — measurements unavailable (retrying)";
 
   const getSpecialLabel = (c) => {
     if (c.is_women_only) return 'Women';
     if (c.is_first_class) return '1st Class';
     if (c.is_differently_abled) return 'Divyangjan';
-    return c.status;
+    return band(c) === 'unknown' ? 'Unavailable' : band(c);
   };
-
-  // Render locomotive visual
-  const renderEngineCab = (side) => (
-    <div className={`engine-cab engine-${side}`}>
-      <div className="coach-wheels">
-        <div className="wheel"></div>
-        <div className="wheel"></div>
-      </div>
-      <div className="engine-window"></div>
-      <div className="engine-headlight"></div>
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: side === 'right' ? 'flex-end' : 'flex-start' }}>
-        <span className="engine-title">WAP-7</span>
-        <span className="engine-sub">Locomotive</span>
-      </div>
-    </div>
-  );
 
   return (
     <div className="app-container">
@@ -534,7 +291,7 @@ function App() {
           </div>
           <div className="logo-text">
             <h1>RailVision AI</h1>
-            <span>Smart Occupancy & Passenger Guidance System</span>
+            <span>Coach Occupancy Monitoring Prototype</span>
           </div>
         </div>
         <nav className="nav-tabs">
@@ -558,6 +315,14 @@ function App() {
 
       {/* Main Tab Views */}
       <main className="main-content">
+        <section className="telemetry-banner" data-testid="telemetry-status" role="status">
+          <div><strong>{apiText}</strong><small>Train timetable and platform layout are illustrative, not an official railway feed. Camera reports are supplied by edge clients.</small></div>
+          <div className="telemetry-actions">
+            <button className={mode === "api" ? "selected-mode" : ""} onClick={() => changeMode("api")}>API telemetry</button>
+            <button className={demo ? "selected-mode" : ""} onClick={() => changeMode("demo")}>Illustrative demo</button>
+            {demo && <><button onClick={() => demoScenario("peak")}>Demo peak</button><button onClick={() => demoScenario("offpeak")}>Demo off-peak</button></>}
+          </div>
+        </section>
         {activeTab === 'platform' ? (
           <div className="platform-display animate-fade-in">
             {/* Journey Information Board */}
@@ -592,8 +357,8 @@ function App() {
             <div className="occupancy-grid-container glass card-interactive">
               <div className="grid-header">
                 <div className="grid-title">
-                  <h2>5-Track Station Yard Layout (Guindy Station)</h2>
-                  <p>Click on any active platform train (Platforms 1, 2, 3) to load detailed passenger guidance.</p>
+                  <h2>Illustrative 5-track station layout</h2>
+                  <p>Select a configured platform to view its coach reports.</p>
                 </div>
                 <div className="legend">
                   <div className="legend-item">
@@ -637,12 +402,12 @@ function App() {
                             <span className="train-route-label">
                               <strong>Train {trainObj.train_id}</strong>: {trainObj.origin_station} to {trainObj.destination_station} Local
                             </span>
-                            <span className="track-status-tag status-halted">Halted at Station</span>
+                            <span className="track-status-tag status-halted">Illustrative schedule</span>
                           </>
                         ) : (
                           <>
                             <span className="empty-track-info">{plat.info}</span>
-                            <span className="track-status-tag status-approaching">Arriving Next</span>
+                            <span className="track-status-tag status-approaching">No configured train</span>
                           </>
                         )}
                       </div>
@@ -656,7 +421,7 @@ function App() {
                           {trainObj.direction === 'rtl' && <div className="direct-engine left"><span>WAP-7</span></div>}
                           
                           <div className="direct-coaches-container">
-                            {trainObj.coaches.map((c, i) => {
+                            {trainObj.coaches.map(c => {
                               let specialClass = '';
                               if (c.is_women_only) specialClass = 'women-only';
                               else if (c.is_first_class) specialClass = 'firstclass-only';
@@ -664,12 +429,12 @@ function App() {
 
                               return (
                                 <div 
-                                  key={i}
-                                  className={`direct-coach-block ${c.status.toLowerCase()} ${specialClass}`}
-                                  title={`Coach: ${c.coach_id} (${getSpecialLabel(c)}) - Occupancy: ${c.occupancy_percentage}% (${c.passenger_count} passengers)`}
+                                  key={c.coach_id}
+                                  className={`direct-coach-block ${band(c)} ${specialClass}`}
+                                  title={`Coach: ${c.coach_id} (${getSpecialLabel(c)}) - Occupancy: ${pct(c)} (${count(c)} passengers) · ${source(c)}`}
                                 >
                                   <div className="dc-header">{c.coach_id}</div>
-                                  <div className="dc-percent">{c.occupancy_percentage}%</div>
+                                  <div className="dc-percent">{pct(c)}</div>
                                 </div>
                               );
                             })}
@@ -698,7 +463,7 @@ function App() {
                   <h3>Tambaram Station</h3>
                   <p>
                     <Sparkles size={16} style={{ color: 'hsl(var(--primary))' }} />
-                    Real-time monitoring of local trains (MEMU & Suburban)
+                    Local telemetry workspace · MEMU & suburban design prototype
                   </p>
                 </div>
                 <img 
@@ -707,14 +472,14 @@ function App() {
                   className="banner-mid-image" 
                 />
                 <div className="banner-right-stats">
-                  <h4>Today at Tambaram</h4>
+                  <h4>Current reported data</h4>
                   <div className="banner-stat-row">
-                    <span className="banner-stat-label">Local Trains Halted</span>
-                    <span className="banner-stat-value highlight">36</span>
+                    <span className="banner-stat-label">Configured trains</span>
+                    <span className="banner-stat-value highlight">{Object.keys(trains).length}</span>
                   </div>
                   <div className="banner-stat-row">
-                    <span className="banner-stat-label">Total Passengers Travelled</span>
-                    <span className="banner-stat-value">1,18,560</span>
+                    <span className="banner-stat-label">Current reported count</span>
+                    <span className="banner-stat-value">{currentCoaches.length ? totalReported : "—"}</span>
                   </div>
                 </div>
               </div>
@@ -724,9 +489,9 @@ function App() {
                 <div className="platform-overview-header">
                   <div className="grid-title">
                     <h2>Platform Overview</h2>
-                    <p>Live occupancy of local trains at Tambaram Station</p>
+                    <p>Latest reports from configured train IDs</p>
                   </div>
-                  <select className="platform-select-dropdown" defaultValue="all">
+                  <select className="platform-select-dropdown" value={platformFilter} onChange={e => setPlatformFilter(e.target.value)}>
                     <option value="all">All Platforms</option>
                     <option value="p1">Platform 1</option>
                     <option value="p2">Platform 2</option>
@@ -737,7 +502,7 @@ function App() {
                 </div>
 
                 <div key={animationSessionId} className="platform-tracks-list">
-                  {PLATFORMS_DATA.map((plat) => {
+                  {PLATFORMS_DATA.filter(p => platformFilter === "all" || platformFilter === "p" + p.id).map((plat) => {
                     const isActive = plat.type === "active";
                     const isSelected = selectedTrainId === plat.train_id;
                     const trainObj = isActive ? trains[plat.train_id] : null;
@@ -755,7 +520,7 @@ function App() {
                           <span className="train-route-label">
                             <strong>Train {trainObj.train_id}</strong>: {trainObj.origin_station} → {trainObj.destination_station}
                           </span>
-                          <span className="track-status-tag status-halted">Halted</span>
+                          <span className="track-status-tag status-halted">Configured</span>
                         </>
                       ) : (
                         <>
@@ -775,7 +540,7 @@ function App() {
                             )}
                             
                             <div className="direct-coaches-container">
-                              {trainObj.coaches.map((c, i) => {
+                              {trainObj.coaches.map(c => {
                                 let borderClass = '';
                                 if (c.is_women_only) borderClass = 'women-only';
                                 else if (c.is_first_class) borderClass = 'firstclass-only';
@@ -783,12 +548,12 @@ function App() {
 
                                 return (
                                   <div 
-                                    key={i}
-                                    className={`direct-coach-block ${c.status.toLowerCase()} ${borderClass}`}
-                                    title={`Coach: ${c.coach_id} (${c.is_women_only ? 'Women' : c.is_first_class ? '1st Class' : c.is_differently_abled ? 'Divyangjan' : 'General'}) - Occupancy: ${c.occupancy_percentage}%`}
+                                    key={c.coach_id}
+                                    className={`direct-coach-block ${band(c)} ${borderClass}`}
+                                    title={`Coach: ${c.coach_id} (${c.is_women_only ? 'Women' : c.is_first_class ? '1st Class' : c.is_differently_abled ? 'Divyangjan' : 'General'}) - Occupancy: ${pct(c)} · ${source(c)}`}
                                   >
                                     <div className="dc-header">{c.coach_id}</div>
-                                    <div className="dc-percent">{c.occupancy_percentage}%</div>
+                                    <div className="dc-percent">{pct(c)}</div>
                                   </div>
                                 );
                               })}
@@ -810,13 +575,13 @@ function App() {
 
                 <div className="admin-legend">
                   <div className="legend-item">
-                    <div className="legend-dot dot-low"></div> Low (&lt;50%)
+                    <div className="legend-dot dot-low"></div> Low (&lt;40%)
                   </div>
                   <div className="legend-item">
-                    <div className="legend-dot dot-medium"></div> Medium (50%-79%)
+                    <div className="legend-dot dot-medium"></div> Medium (40%-74%)
                   </div>
                   <div className="legend-item">
-                    <div className="legend-dot dot-high"></div> High (&ge;80%)
+                    <div className="legend-dot dot-high"></div> High (&ge;75%)
                   </div>
                   <div className="legend-item">
                     <span className="badge badge-women" style={{ fontSize: '0.65rem', border: '1.5px solid hsl(var(--women))' }}>WOMEN (Pink Border)</span>
@@ -842,7 +607,7 @@ function App() {
                       <p>{activeTrain.train_name}</p>
                     </div>
                     <span className="badge badge-low" style={{ textTransform: 'none' }}>
-                      Platform {activeTrain.platform} • Local Telemetry Active
+                      Platform {activeTrain.platform} • {demo ? "Demo" : apiConnected ? "API connected" : "API unavailable"}
                     </span>
                   </div>
 
@@ -875,9 +640,9 @@ function App() {
                         <Users size={18} />
                       </div>
                       <div className="deepdive-stat-content">
-                        <span className="deepdive-stat-label">Passengers inside Train</span>
+                        <span className="deepdive-stat-label">Reported passenger count</span>
                         <span className="deepdive-stat-val">
-                          {activeTrain.coaches.reduce((sum, c) => sum + c.passenger_count, 0)}
+                          {activeObserved.length ? activeObserved.reduce((sum, c) => sum + c.passenger_count, 0) : "—"}
                         </span>
                       </div>
                     </div>
@@ -887,9 +652,9 @@ function App() {
                         <TrendingUp size={18} />
                       </div>
                       <div className="deepdive-stat-content">
-                        <span className="deepdive-stat-label">Departed at Tambaram</span>
+                        <span className="deepdive-stat-label">Reporting coaches</span>
                         <span className="deepdive-stat-val">
-                          {Math.round(activeTrain.coaches.reduce((sum, c) => sum + c.passenger_count, 0) * 0.18)}
+                          {activeObserved.length}/{activeTrain.coaches.length}
                         </span>
                       </div>
                     </div>
@@ -898,7 +663,7 @@ function App() {
                   {/* Schematic Interactive Selection */}
                   <div className="heatmap-layout-wrapper">
                     <div className="heatmap-instruction">
-                      <strong>Compartment Selection Heatmap:</strong> Click any coach below to view passenger layout distribution.
+                      <strong>Coach selection:</strong> Click a coach to view its actual reported metadata and source.
                     </div>
                     <div className="train-schematic-row">
                       {activeTrain.direction === 'ltr' && (
@@ -917,11 +682,11 @@ function App() {
                         return (
                           <div
                             key={c.coach_id}
-                            className={`schematic-coach-btn ${c.status.toLowerCase()} ${coachTypeClass} ${isSelCoach ? 'selected' : ''}`}
+                            className={`schematic-coach-btn ${band(c)} ${coachTypeClass} ${isSelCoach ? 'selected' : ''}`}
                             onClick={() => setSelectedCoachId(c.coach_id)}
                           >
                             <span className="schematic-coach-label">{c.coach_id}</span>
-                            <span className="schematic-coach-percent">{c.occupancy_percentage}%</span>
+                            <span className="schematic-coach-percent">{pct(c)}</span>
                           </div>
                         );
                       })}
@@ -933,112 +698,34 @@ function App() {
                       )}
                     </div>
 
-                    {/* Inner Compartment Jetson CCTV Edge AI Analytics */}
                     {activeTrain.coaches.find(c => c.coach_id === selectedCoachId) && (() => {
                       const coach = activeTrain.coaches.find(c => c.coach_id === selectedCoachId);
-                      const totalOcc = coach.occupancy_percentage;
-                      
-                      // Compute zone densities
-                      const leftVestibule = Math.min(100, Math.round(totalOcc * 1.12));
-                      const seatingBay = Math.round(totalOcc * 0.88);
-                      const rightVestibule = Math.min(100, Math.round(totalOcc * 1.04));
-                      
-                      const getZoneStatus = (pct) => {
-                        if (pct < 50) return { label: 'Clear', class: 'clear' };
-                        if (pct < 80) return { label: 'Moderate', class: 'moderate' };
-                        return { label: 'Congested', class: 'congested' };
-                      };
-                      
-                      const leftStatus = getZoneStatus(leftVestibule);
-                      const seatingStatus = getZoneStatus(seatingBay);
-                      const rightStatus = getZoneStatus(rightVestibule);
-
-                      return (
-                        <div className="coach-ai-analytics">
-                          <div className="ai-header">
-                            <div className="ai-title">
-                              <Camera size={18} style={{ color: 'hsl(var(--primary))' }} />
-                              <h4>Live CCTV AI Analysis: Coach {coach.coach_id}</h4>
-                            </div>
-                            <span className="badge badge-low" style={{ textTransform: 'none' }}>
-                              Jetson Unit: Node-TAMB-P{activeTrain.platform}-{coach.coach_id}
-                            </span>
+                      const capacity = coach.capacity || (coach.is_first_class ? 50 : coach.is_differently_abled ? 30 : 100);
+                      return <div className="coach-ai-analytics">
+                        <div className="ai-header">
+                          <div className="ai-title">
+                            <Camera size={18} />
+                            <h4>Coach telemetry: {coach.coach_id}</h4>
                           </div>
-                          
-                          <div className="ai-layout-grid">
-                            {/* Left Section: Camera and AI Model Stats */}
-                            <div className="ai-card-info">
-                              <div className="ai-card-title">Surveillance Telemetry</div>
-                              <div className="ai-metric-row">
-                                <span className="ai-metric-label">Camera Status</span>
-                                <span className={`ai-metric-value success`}>ONLINE (1080p @ 30fps)</span>
-                              </div>
-                              <div className="ai-metric-row">
-                                <span className="ai-metric-label">AI Object Model</span>
-                                <span className="ai-metric-value">YOLOv8-Crowd-v4.2</span>
-                              </div>
-                              <div className="ai-metric-row">
-                                <span className="ai-metric-label">Inference Latency</span>
-                                <span className="ai-metric-value success">11.8 ms</span>
-                              </div>
-                              <div className="ai-metric-row">
-                                <span className="ai-metric-label">Passengers Onboard</span>
-                                <span className="ai-metric-value">{coach.passenger_count} / {coach.is_first_class ? 50 : coach.is_differently_abled ? 30 : 100}</span>
-                              </div>
-                              <div className="ai-metric-row">
-                                <span className="ai-metric-label">Luggage Density</span>
-                                <span className="ai-metric-value">
-                                  {coach.occupancy_percentage < 50 ? "Low" : coach.occupancy_percentage < 80 ? "Medium" : "High"}
-                                </span>
-                              </div>
-                              <div className="ai-metric-row">
-                                <span className="ai-metric-label">Flow Rate</span>
-                                <span className="ai-metric-value">
-                                  {coach.occupancy_percentage < 50 ? "+1 / sec" : coach.occupancy_percentage < 80 ? "+2 / sec" : "+4 / sec"}
-                                </span>
-                              </div>
-                            </div>
-                            
-                            {/* Right Section: Zone-by-Zone Occupancy Levels */}
-                            <div className="ai-zones-container">
-                              <div className="ai-card-title" style={{ paddingLeft: '0.25rem' }}>Compartment Zone Crowd Density</div>
-                              
-                              {/* Left Vestibule */}
-                              <div className="ai-zone-bar-wrapper">
-                                <div className="ai-zone-info-row">
-                                  <span className="ai-zone-label">Vestibule Area (Left Side)</span>
-                                  <span className={`ai-zone-density-badge ${leftStatus.class}`}>{leftStatus.label} ({leftVestibule}%)</span>
-                                </div>
-                                <div className="ai-zone-progress-bg">
-                                  <div className={`ai-zone-progress-fill ${leftStatus.class}`} style={{ width: `${leftVestibule}%` }}></div>
-                                </div>
-                              </div>
-                              
-                              {/* Seating Bay (Center) */}
-                              <div className="ai-zone-bar-wrapper">
-                                <div className="ai-zone-info-row">
-                                  <span className="ai-zone-label">Seating Cabin (Center Bay)</span>
-                                  <span className={`ai-zone-density-badge ${seatingStatus.class}`}>{seatingStatus.label} ({seatingBay}%)</span>
-                                </div>
-                                <div className="ai-zone-progress-bg">
-                                  <div className={`ai-zone-progress-fill ${seatingStatus.class}`} style={{ width: `${seatingBay}%` }}></div>
-                                </div>
-                              </div>
-                              
-                              {/* Right Vestibule */}
-                              <div className="ai-zone-bar-wrapper">
-                                <div className="ai-zone-info-row">
-                                  <span className="ai-zone-label">Vestibule Area (Right Side)</span>
-                                  <span className={`ai-zone-density-badge ${rightStatus.class}`}>{rightStatus.label} ({rightVestibule}%)</span>
-                                </div>
-                                <div className="ai-zone-progress-bg">
-                                  <div className={`ai-zone-progress-fill ${rightStatus.class}`} style={{ width: `${rightVestibule}%` }}></div>
-                                </div>
-                              </div>
-                            </div>
+                          <span className="badge badge-low" style={{textTransform:'none'}} data-testid="coach-source">{source(coach)}</span>
+                        </div>
+                        <div className="ai-layout-grid">
+                          <div className="ai-card-info">
+                            <div className="ai-card-title">Reported observation</div>
+                            <div className="ai-metric-row"><span className="ai-metric-label">Data source</span><span className="ai-metric-value">{source(coach)}</span></div>
+                            <div className="ai-metric-row"><span className="ai-metric-label">Last received</span><span className="ai-metric-value">{!demo && coach.observed_at ? new Date(coach.observed_at * 1000).toLocaleString() : "—"}</span></div>
+                            <div className="ai-metric-row"><span className="ai-metric-label">Reported model</span><span className="ai-metric-value">{current(coach) && !demo ? coach.model_name || "Not reported" : "—"}</span></div>
+                            <div className="ai-metric-row"><span className="ai-metric-label">Inference latency</span><span className="ai-metric-value">{current(coach) && !demo && coach.inference_ms != null ? coach.inference_ms + " ms" : "—"}</span></div>
+                            <div className="ai-metric-row"><span className="ai-metric-label">Passengers / configured capacity</span><span className="ai-metric-value" data-testid="coach-count">{count(coach)} / {capacity}</span></div>
+                          </div>
+                          <div className="ai-zones-container">
+                            <div className="ai-card-title">Reported coach occupancy</div>
+                            <div className="ai-zone-info-row"><span className="ai-zone-label">Overall occupancy</span><strong data-testid="coach-occupancy">{pct(coach)}</strong></div>
+                            <div className="ai-zone-progress-bg"><div className={"ai-zone-progress-fill " + (band(coach)==="high"?"congested":band(coach)==="medium"?"moderate":"clear")} style={{width: current(coach) ? coach.occupancy_percentage + "%" : "0%"}} /></div>
+                            <p className="telemetry-note">Occupancy is based on the configured capacity and reported count. Zone density, luggage, passenger flow, and seat positions are not measured by the current edge pipeline.</p>
                           </div>
                         </div>
-                      );
+                      </div>;
                     })()}
                   </div>
                 </div>
@@ -1050,7 +737,7 @@ function App() {
               {/* Live Alerts Widget */}
               <div className="sidebar-widget glass card-interactive animate-fade-in">
                 <div className="widget-header">
-                  <h3>Live Alerts</h3>
+                  <h3>{demo ? "Demo alerts" : "Reported occupancy alerts"}</h3>
                   <span className="widget-badge">{activeAlerts.length}</span>
                 </div>
                 <div className="sidebar-alerts-list">
@@ -1071,19 +758,19 @@ function App() {
                     </div>
                   )) : (
                     <div className="empty-track-info" style={{ textAlign: 'center', padding: '1rem' }}>
-                      All systems nominal. No active alerts.
+                      No fresh high-occupancy reports available.
                     </div>
                   )}
                 </div>
-                <span className="widget-link-red">View All Alerts</span>
+                <span className="widget-link-red">Only current reports are included</span>
               </div>
 
               {/* Camera Status Donut Widget */}
               <div className="sidebar-widget glass card-interactive animate-fade-in">
                 <div className="widget-header">
-                  <h3>Camera Status</h3>
-                  <span className="camera-ratio-text" style={{ color: onlineCameras === totalCameras ? 'hsl(var(--success))' : 'hsl(var(--warning))' }}>
-                    {onlineCameras} / {totalCameras} Online
+                  <h3>Camera Reports</h3>
+                  <span className="camera-ratio-text" style={{ color: onlineCameras > 0 ? 'hsl(var(--success))' : 'hsl(var(--warning))' }}>
+                    {onlineCameras} fresh / {totalCameras} configured
                   </span>
                 </div>
                 <div className="donut-chart-container">
@@ -1095,7 +782,7 @@ function App() {
                     />
                     <path className="circle-fill-green"
                       strokeDasharray={`${cameraOnlinePercentage}, 100`}
-                      style={{ stroke: onlineCameras === totalCameras ? 'hsl(var(--success))' : 'hsl(var(--warning))' }}
+                      style={{ stroke: onlineCameras > 0 ? 'hsl(var(--success))' : 'hsl(var(--warning))' }}
                       d="M18 2.0845
                         a 15.9155 15.9155 0 0 1 0 31.831
                         a 15.9155 15.9155 0 0 1 0 -31.831"
@@ -1103,14 +790,14 @@ function App() {
                   </svg>
                   <div className="donut-legend">
                     <div className="donut-legend-item">
-                      <span className="donut-dot green"></span> {onlineCameras} Online
+                      <span className="donut-dot green"></span> {onlineCameras} Fresh camera reports
                     </div>
                     <div className="donut-legend-item">
-                      <span className="donut-dot red"></span> {totalCameras - onlineCameras} Offline
+                      <span className="donut-dot red"></span> {totalCameras - onlineCameras} No fresh camera report
                     </div>
                   </div>
                 </div>
-                <span className="widget-link-blue">View Camera Grid</span>
+                <span className="widget-link-blue">Counted from recent camera-source reports</span>
               </div>
 
               {/* System Health Widget */}
@@ -1121,30 +808,30 @@ function App() {
                 <div className="system-health-list">
                   <div className="health-row">
                     <div className="health-row-label">
-                      <span className="donut-dot green"></span> Jetson Units
+                      <span className="donut-dot green"></span> Edge camera reports
                     </div>
-                    <span className="health-row-val">{onlineCameras}/{totalCameras} Online</span>
+                    <span className="health-row-val">{onlineCameras}/{totalCameras} fresh</span>
                   </div>
                   <div className="health-row">
                     <div className="health-row-label">
                       <span className="donut-dot green"></span> Server
                     </div>
-                    <span className="health-row-val">Online</span>
+                    <span className="health-row-val">{apiConnected ? "Online" : demo ? "Not used" : "Offline"}</span>
                   </div>
                   <div className="health-row">
                     <div className="health-row-label">
                       <span className="donut-dot green"></span> Database
                     </div>
-                    <span className="health-row-val">Healthy</span>
+                    <span className="health-row-val">{health?.database === "online" ? "Online" : "Unknown"}</span>
                   </div>
                   <div className="health-row">
                     <div className="health-row-label">
                       <span className="donut-dot green"></span> Network
                     </div>
-                    <span className="health-row-val">Stable</span>
+                    <span className="health-row-val">{apiConnected ? "Local API reachable" : "Not verified"}</span>
                   </div>
                 </div>
-                <span className="widget-link-blue">View System Details</span>
+                <span className="widget-link-blue">No production railway connection is claimed</span>
               </div>
             </div>
           </div>
@@ -1153,8 +840,8 @@ function App() {
 
       {/* Footer */}
       <footer className="footer-bar">
-        <span>© 2026 Southern Railways - RailVision AI Division</span>
-        <span>Developer Console | Edge CCTV Nodes: 66/66 Online</span>
+        <span>RailVision · student engineering prototype (not affiliated with Indian Railways)</span>
+        <span>{apiText}</span>
       </footer>
     </div>
   );
