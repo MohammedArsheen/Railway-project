@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from models import TrainStatus, CoachOccupancy
 from typing import List
@@ -143,7 +143,7 @@ def get_train_status(train_id: str):
     return train_database[train_id]
 
 @app.post("/api/train/{train_id}/coach/{coach_id}", response_model=CoachOccupancy)
-def update_coach_occupancy(train_id: str, coach_id: str, occupancy: int, passenger_count: int):
+def update_coach_occupancy(train_id: str, coach_id: str, occupancy: int = Query(..., ge=0, le=100), passenger_count: int = Query(..., ge=0)):
     if train_id not in train_database:
         raise HTTPException(status_code=404, detail="Train not found")
     
